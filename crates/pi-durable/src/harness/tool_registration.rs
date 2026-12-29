@@ -87,6 +87,10 @@ pub struct ToolRegistration {
     /// Not offered to the model until `model_tools` names it (in its list or its `add`, which `add_tools` writes).
     /// Other tools can call it any time.
     pub deferred: bool,
+    /// Opt-in mid-stream pre-execution: when `HarnessSettings::streaming_tool_execution` is enabled, the generation
+    /// may start executing this tool as soon as its `ToolcallEnd` event arrives instead of waiting for stream `Done`.
+    /// Only enable for leaf tools that do not call `execute_tool()`, `commit()`, `memo()`, or `create_task()`.
+    pub stream_execute: bool,
     pub output_limits: Option<ToolOutputLimits>,
     pub execute: ExecuteFn,
 }
@@ -124,6 +128,11 @@ impl ToolRegistration {
 
     pub fn with_deferred(mut self) -> Self {
         self.deferred = true;
+        self
+    }
+
+    pub fn with_stream_execute(mut self, enabled: bool) -> Self {
+        self.stream_execute = enabled;
         self
     }
 
@@ -169,6 +178,7 @@ where
         structured_output_schema: None,
         callers: None,
         deferred: false,
+        stream_execute: false,
         output_limits: None,
         execute: Arc::new(move |args, api, context| Box::pin(execute(args, api, context))),
     }

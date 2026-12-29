@@ -18,6 +18,7 @@ use super::scheduler::{IndexSizes, Scheduler};
 use super::submissions::{Submission, Submissions};
 use super::task_graph::{TaskGraphView, TaskGraphWatch};
 use super::telemetry::DurableTelemetry;
+use super::tool::pipelined::PipelinedToolStore;
 use super::types::{AbortSubmissionResult, AbortTaskResult, HarnessInspection, Wake};
 use super::usage::{PROVIDER_DOC, ProviderSessions, USAGE_DOC, UsageState, add_usage_state};
 use super::util::{cancellation, scan_all};
@@ -44,6 +45,7 @@ struct HarnessHooks {
     telemetry: Arc<DurableTelemetry>,
     scheduler: OnceLock<Weak<Scheduler>>,
     provider_sessions: Arc<ProviderSessions>,
+    pipelined_tools: Arc<PipelinedToolStore>,
 }
 
 #[async_trait]
@@ -65,10 +67,13 @@ impl SessionHooks for HarnessHooks {
     /// Signal and join task invocations after the close listeners and before Storage closes, then free the provider
     /// resources they used, such as cached sockets.
     async fn before_close(&self) {
+        self.pipelined_tools.abort_all().await;
         let scheduler = self.scheduler.get().and_then(Weak::upgrade);
         if let Some(scheduler) = scheduler {
             scheduler.join().await;
         }
+        // Reap any pipelined tasks spawned during scheduler shutdown before storage closes.
+        self.pipelined_tools.abort_all().await;
         self.provider_sessions.cleanup();
     }
 
@@ -136,6 +141,7 @@ impl Harness {
             telemetry: telemetry.clone(),
             scheduler: OnceLock::new(),
             provider_sessions: Arc::default(),
+            pipelined_tools: Arc::default(),
         });
         let session = create_session(
             storage,
@@ -167,6 +173,7 @@ impl Harness {
             telemetry,
             read_only: options.read_only,
             provider_sessions: hooks.provider_sessions.clone(),
+            pipelined_tools: hooks.pipelined_tools.clone(),
         });
         let scheduler = Scheduler::new(core.clone(), without_abort_signal(context));
         let _ = hooks.scheduler.set(Arc::downgrade(&scheduler));

@@ -35,11 +35,12 @@ pub mod view;
 mod view_window;
 
 pub use agent::{AGENT_DOC, INSTRUCTIONS_KEY, add_tools, configure, create_agent};
-pub use conversation::{Conversation, CreateOptions, EntryRange};
+pub use conversation::{CompactResetOptions, Conversation, CreateOptions, EntryRange};
 pub use core::{
     ConversationCreatedHook, EnvBuilder, EnvTarget, HarnessOptions, NowFn, ReportFn, WakeFn, default_harness_identity,
 };
 pub use define::*;
+pub use generation::StreamEventHook;
 pub use host::{ConversationInit, Harness};
 pub use registry::{Registry, RegistryReader, RegistrySnapshot, builtin_tasks, create_registry};
 pub use scheduler::{ConversationHandle, HookApi, IndexSizes, TaskRuntime};

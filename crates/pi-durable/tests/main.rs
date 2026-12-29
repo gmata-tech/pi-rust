@@ -24,6 +24,7 @@ mod harness_inbox;
 mod harness_input_entries;
 mod harness_inspect;
 mod harness_json;
+mod harness_larimar_enhancements;
 mod harness_lifecycle;
 mod harness_live_deltas;
 mod harness_nested_tools;

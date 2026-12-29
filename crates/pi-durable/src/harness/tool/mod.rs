@@ -4,6 +4,7 @@
 
 mod api;
 mod execute;
+pub(crate) mod pipelined;
 mod result;
 mod settle;
 
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use api::{ExecuteToolOptions, ToolExecutionApi};
+pub(crate) use execute::spawn_pipelined_call;
 pub use result::{append_tool_result, harness_error};
 
 use super::scheduler::{HookApi, TaskRuntime};

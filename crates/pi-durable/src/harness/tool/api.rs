@@ -52,6 +52,8 @@ pub(crate) struct CallState {
     pub made_nested: Mutex<Option<MemoCommit>>,
     /// Whether the call reruns after a restart (`replay: safe`).
     pub resumes: bool,
+    /// Present while executing inside mid-stream `stream_execute` pipelining (before the `pi.tool` task exists).
+    pub pipelined_agent: Option<Agent>,
 }
 
 /// Options of [`ToolExecutionApi::execute_tool`].
@@ -96,6 +98,15 @@ impl ToolExecutionApi {
         Ok(())
     }
 
+    fn assert_not_pipelined(&self, op: &str) -> DurableResult<()> {
+        if self.state.pipelined_agent.is_some() {
+            return Err(DurableError::error(format!(
+                "ToolExecutionApi::{op} is not available during stream_execute; disable stream_execute on tool calls that spawn nested tasks or commits"
+            )));
+        }
+        Ok(())
+    }
+
     /// The tool task's phase snapshot.
     pub fn registry(&self) -> RegistrySnapshot {
         self.runtime.registry()
@@ -103,6 +114,9 @@ impl ToolExecutionApi {
 
     /// The calling conversation's agent, as the tool task's phase resolved it.
     pub async fn agent(&self, context: &Context) -> DurableResult<Agent> {
+        if let Some(agent) = &self.state.pipelined_agent {
+            return Ok(agent.clone());
+        }
         self.runtime.agent(context).await
     }
 
@@ -155,6 +169,9 @@ impl ToolExecutionApi {
             return Err(cancellation(context));
         }
         lock(&self.state.reported).details = Some(value);
+        if self.state.pipelined_agent.is_some() {
+            return Ok(());
+        }
         let committed = self.progress.mark_and_wait();
         let wait = async move { committed.await.unwrap_or(Ok(())) };
         with_context(wait, context).await
@@ -166,6 +183,7 @@ impl ToolExecutionApi {
         F: FnOnce(Tx) -> Fut + Send + 'static,
         Fut: Future<Output = DurableResult<T>> + Send + 'static,
     {
+        self.assert_not_pipelined("commit")?;
         self.runtime.commit_map(change, context).await
     }
 
@@ -181,14 +199,17 @@ impl ToolExecutionApi {
         F: FnOnce(Tx) -> Fut + Send + 'static,
         Fut: Future<Output = DurableResult<T>> + Send + 'static,
     {
+        self.assert_not_pipelined("commit_with_options")?;
         self.runtime.commit_map_with_options(change, context, options).await
     }
 
     pub async fn memo(&self, name: &str) -> DurableResult<Option<Json>> {
+        self.assert_not_pipelined("memo")?;
         self.runtime.memo(name).await
     }
 
     pub async fn memo_or(&self, name: &str, candidate: Json, context: &Context) -> DurableResult<Json> {
+        self.assert_not_pipelined("memo_or")?;
         self.runtime.memo_or(name, candidate, context).await
     }
 
@@ -200,6 +221,7 @@ impl ToolExecutionApi {
         options: TaskOptions,
         context: &Context,
     ) -> DurableResult<TaskId> {
+        self.assert_not_pipelined("create_task")?;
         let mut options = TaskOptions { conversation_id: None, ..options };
         if matches!(options.ownership, TaskOwnership::Task(_)) && !self.state.resumes {
             options.abandon_on_restart = true;
@@ -208,10 +230,12 @@ impl ToolExecutionApi {
     }
 
     pub async fn get_task(&self, id: TaskId, context: &Context) -> DurableResult<Option<TaskRecord>> {
+        self.assert_not_pipelined("get_task")?;
         self.runtime.get_task(id, context).await
     }
 
     pub async fn wait_for_task(&self, id: TaskId, context: &Context) -> DurableResult<TaskRecord> {
+        self.assert_not_pipelined("wait_for_task")?;
         self.runtime.wait_for_task(id, context).await
     }
 
@@ -220,6 +244,7 @@ impl ToolExecutionApi {
         id: ConversationId,
         context: &Context,
     ) -> DurableResult<Option<ConversationHandle>> {
+        self.assert_not_pipelined("conversation")?;
         self.runtime.conversation(id, context).await
     }
 
@@ -229,6 +254,7 @@ impl ToolExecutionApi {
         owner: S::Owner,
         context: &Context,
     ) -> DurableResult<Option<Json>> {
+        self.assert_not_pipelined("snapshot")?;
         self.runtime.snapshot(token, owner, context).await
     }
 
@@ -239,6 +265,7 @@ impl ToolExecutionApi {
         key: &str,
         context: &Context,
     ) -> DurableResult<Option<Json>> {
+        self.assert_not_pipelined("family_snapshot")?;
         self.runtime.family_snapshot(token, owner, key, context).await
     }
 
@@ -249,6 +276,7 @@ impl ToolExecutionApi {
         at: EntryId,
         context: &Context,
     ) -> DurableResult<Option<Json>> {
+        self.assert_not_pipelined("snapshot_as_of")?;
         self.runtime.snapshot_as_of(token, conversation_id, at, context).await
     }
 
@@ -259,6 +287,7 @@ impl ToolExecutionApi {
         owner: S::Owner,
         context: &Context,
     ) -> DurableResult<Option<DocumentWatch>> {
+        self.assert_not_pipelined("watch_doc")?;
         self.runtime.watch_doc(token, owner, context).await
     }
 
@@ -271,6 +300,7 @@ impl ToolExecutionApi {
         options: ExecuteToolOptions,
     ) -> DurableResult<NestedToolExecutionResult> {
         self.assert_live()?;
+        self.assert_not_pipelined("execute_tool")?;
         let key = match options.key {
             Some(key) => {
                 check_key(&key)?;
