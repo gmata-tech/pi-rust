@@ -11,6 +11,7 @@ use super::agent::{AGENT_DOC, resolve_agent};
 use super::registry::{RegistryReader, RegistrySnapshot};
 use super::settings::{Settings, SettingsSource, resolve_settings};
 use super::telemetry::DurableTelemetry;
+use super::tool::pipelined::PipelinedToolStore;
 use super::types::{Agent, AgentState, Wake};
 use super::usage::ProviderSessions;
 use crate::env::SharedEnv;
@@ -187,6 +188,7 @@ pub(crate) struct HarnessCore {
     /// never commits, runs anything, or asks for a wakeup.
     pub read_only: bool,
     pub provider_sessions: Arc<ProviderSessions>,
+    pub pipelined_tools: Arc<PipelinedToolStore>,
 }
 
 impl HarnessCore {

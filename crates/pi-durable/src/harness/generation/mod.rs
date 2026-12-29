@@ -9,7 +9,7 @@ mod round;
 use std::sync::{Arc, LazyLock};
 
 use futures::future::BoxFuture;
-use pi_ai::{AssistantMessage, DeferredHandle, Message, ThinkingLevel, ToolCall};
+use pi_ai::{AssistantMessage, AssistantMessageEvent, DeferredHandle, Message, ThinkingLevel, ToolCall};
 use pi_chord::{Context, Json};
 use serde::{Deserialize, Serialize};
 
@@ -113,11 +113,16 @@ pub struct GenerationResult {
 
 type Hook<A, R> = Arc<dyn Fn(A, HookApi, Context) -> BoxFuture<'static, DurableResult<R>> + Send + Sync>;
 
+/// Non-blocking observer invoked synchronously for each streaming provider event as it arrives.
+pub type StreamEventHook = Arc<dyn Fn(&AssistantMessageEvent) + Send + Sync>;
+
 /// Hooks of the built-in generation task.
 #[derive(Clone, Default)]
 pub struct GenerationHooks {
     /// Before every request, including recovery; the result is used for that request only.
     pub before_request: Option<Hook<Vec<Message>, Option<Vec<Message>>>>,
+    /// Invoked synchronously for each `AssistantMessageEvent` during streaming (must not block).
+    pub on_stream_event: Option<StreamEventHook>,
     /// Every terminal provider message, before classification.
     pub after_response: Option<Hook<AssistantMessage, ()>>,
     /// A final answer; the first continuation appends a user message and continues the run.

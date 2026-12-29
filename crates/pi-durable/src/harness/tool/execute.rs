@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use pi_ai::{ContentBlock, JsonObject};
-use pi_chord::{Context, Json};
+use pi_ai::{ContentBlock, JsonObject, ToolCall};
+use pi_chord::{AbortController, AbortSignal, Context, Json, with_abort_signal, without_abort_signal};
 
 use super::api::{CallState, Reported, ToolExecutionApi};
+use super::pipelined::{PipelinedCall, PipelinedCallOutcome};
 use super::result::{
     bound_content, harness_error, output_limits, output_value, structured_output_error, tool_diagnostic, truncated,
 };
@@ -17,7 +18,7 @@ use super::{
     json_equal, prepare, read_call, resolve_tool, resolved_call, tools_under, validate,
 };
 use crate::documents::encode;
-use crate::env::ShellOutputWindow;
+use crate::env::{SharedEnv, ShellOutputWindow};
 use crate::errors::{DurableError, DurableResult};
 use crate::harness::agent::tool_extension;
 use crate::harness::live::{LIVE_DOC, SlotRef, SlotStatus, tool_slot};
@@ -26,8 +27,8 @@ use crate::harness::output::OutputBuffer;
 use crate::harness::progress::PROGRESS_BYTES_PER_SECOND;
 use crate::harness::scheduler::TaskRuntime;
 use crate::harness::tool_registration::{Retain, ToolCaller, ToolRegistration, ToolReplay};
-use crate::harness::types::{DiagnosticSeverity, ToolExecutionResult};
-use crate::harness::util::lock;
+use crate::harness::types::{Agent, DiagnosticSeverity, ToolExecutionResult};
+use crate::harness::util::{cancellation, lock};
 use crate::session::Tx;
 use crate::types::{AbortReason, ReportFrom, TaskRecord, TaskState};
 
@@ -53,6 +54,54 @@ pub(super) async fn call(task: TaskRecord, runtime: TaskRuntime, context: Contex
         };
     };
     let call = resolved_call(made, Some(tool.name()), &context);
+    if let (ToolTaskInput::Model { call_id, .. }, Some(owner)) = (&input, task.owner)
+        && let Some(pipelined) = runtime.scheduler.core.pipelined_tools.take(owner, call_id)
+    {
+        if json_equal(&pipelined.original_args, &call.call.arguments) {
+            let controller = pipelined.controller.clone();
+            let listener_id = runtime.signal().add_listener(move |reason| {
+                controller.abort(Some(reason.clone()));
+            });
+            let joined = pipelined.handle.await;
+            runtime.signal().remove_listener(listener_id);
+            match joined {
+                Ok(PipelinedCallOutcome::Rejected { result }) => {
+                    return reject(&runtime, &input, &call, Some(&*tool), result, &context).await;
+                }
+                Ok(PipelinedCallOutcome::Executed { args, result, ending, state, duration_ms }) => {
+                    let (conversation_id, task_id) = (runtime.conversation_id(), runtime.task_id());
+                    let replay = tool.replay.unwrap_or_default();
+                    let intent = args;
+                    let renamed = renamed(&input, &call);
+                    let change = move |tx: Tx, _| async move {
+                        tx.doc(&LIVE_DOC, conversation_id).await?.edit(|live| {
+                            if let Some(mut slot) = tool_slot(live, task_id) {
+                                slot.set_status(SlotStatus::Running);
+                            }
+                        })?;
+                        let checkpoint = ToolTaskCheckpoint::Execute { arguments: intent, replay, tool: renamed };
+                        Ok(Some(TaskState::Running { checkpoint: encode(&checkpoint)? }))
+                    };
+                    runtime.commit(change, &context).await?;
+                    let result = final_result(&runtime, &input, &call, &tool, result, &state, &context).await?;
+                    let executed = Executed { duration_ms, structured: tool.structured_output_schema.is_some() };
+                    return settle(&runtime, &input, &call, ending, result, &context, Some(executed)).await;
+                }
+                Ok(PipelinedCallOutcome::Aborted(error)) => {
+                    if runtime.signal().aborted() {
+                        return Err(error);
+                    }
+                }
+                Err(join_error) => {
+                    let error = harness_error("tool_error", &format!("Pipelined tool task failed: {join_error}"));
+                    return reject(&runtime, &input, &call, Some(&*tool), error, &context).await;
+                }
+            }
+        } else {
+            pipelined.controller.abort(None);
+            let _ = pipelined.handle.await;
+        }
+    }
     let checked = prepare(&tool, &call.call.arguments).and_then(|args| validate(&tool, &call.call, args));
     let mut args = match checked {
         Ok(args) => args,
@@ -290,6 +339,7 @@ async fn run(
         sequence: AtomicU32::new(0),
         made_nested: Mutex::new(None),
         resumes: tool.replay == Some(ToolReplay::Safe),
+        pipelined_agent: None,
     });
     let streams = !matches!(input, ToolTaskInput::Nested { progress: Some(false), .. });
     let progress = publish_progress(runtime, state.clone(), streams);
@@ -443,4 +493,100 @@ async fn final_result(
     let mut diagnostics = last.diagnostics.take().unwrap_or_default();
     diagnostics.extend(harness);
     Ok(ToolExecutionResult { output: Some(content), diagnostics: Some(diagnostics), ..last })
+}
+
+/// Validate, run `before_tool` hooks, and start executing a `stream_execute`-opted leaf tool immediately upon
+/// `ToolcallEnd` while the provider stream is still running.
+pub(crate) async fn spawn_pipelined_call(
+    runtime: &TaskRuntime,
+    agent: &Agent,
+    env: Option<SharedEnv>,
+    tool: Arc<ToolRegistration>,
+    call: ToolCall,
+    batch_signal: AbortSignal,
+    context: &Context,
+) -> DurableResult<PipelinedCall> {
+    let original_args = call.arguments.clone();
+    let controller = AbortController::new();
+    let checked = prepare(&tool, &call.arguments).and_then(|args| validate(&tool, &call, args));
+    let args = match checked {
+        Ok(args) => args,
+        Err(message) => {
+            let result = invalid(&message);
+            let handle = tokio::spawn(async move { PipelinedCallOutcome::Rejected { result } });
+            return Ok(PipelinedCall { original_args, controller, handle });
+        }
+    };
+    let linked = controller.clone();
+    let batch_listener = batch_signal.add_listener(move |reason| {
+        linked.abort(Some(reason.clone()));
+    });
+    let limits = output_limits(Some(&*tool));
+    let reported = Reported { output: OutputBuffer::new(limits), limits, diagnostics: Vec::new(), details: None };
+    let state = Arc::new(CallState {
+        reported: Mutex::new(reported),
+        ended: AtomicBool::new(false),
+        admissions: Mutex::new(Vec::new()),
+        sequence: AtomicU32::new(0),
+        made_nested: Mutex::new(None),
+        resumes: tool.replay == Some(ToolReplay::Safe),
+        pipelined_agent: Some(agent.clone()),
+    });
+    let progress = publish_progress(runtime, state.clone(), false);
+    let output_window = (limits.retain == Retain::Tail).then(|| ShellOutputWindow {
+        max_bytes: limits.max_bytes as u64,
+        max_lines: limits.max_lines as u64,
+        min_interval_ms: runtime.settings().progress.output_interval_ms as f64,
+        bytes_per_second: PROGRESS_BYTES_PER_SECOND,
+    });
+    let call_signal = controller.signal();
+    let base_context = without_abort_signal(context);
+    let call_context = with_abort_signal(&call_signal, &base_context);
+    let api = ToolExecutionApi {
+        task_id: runtime.task_id(),
+        conversation_id: runtime.conversation_id(),
+        call_id: call.id.clone(),
+        caller: ToolCaller::Model,
+        env,
+        output_window,
+        runtime: runtime.clone(),
+        state: state.clone(),
+        progress: progress.clone(),
+    };
+    let tool_name = call.name.clone();
+    let handle = tokio::spawn(async move {
+        let started = Instant::now();
+        let executed = (tool.execute)(args.clone(), api, call_context.clone()).await;
+        let duration_ms = Some(started.elapsed().as_millis() as u64);
+        batch_signal.remove_listener(batch_listener);
+        state.ended.store(true, Ordering::SeqCst);
+        lock(&state.reported).output.end();
+        let _ = progress.stop().await;
+        match executed {
+            Ok(result) => {
+                if call_signal.aborted() {
+                    return PipelinedCallOutcome::Aborted(cancellation(&call_context));
+                }
+                PipelinedCallOutcome::Executed { args, result, ending: Ending::Completed, state, duration_ms }
+            }
+            Err(error) => {
+                if call_signal.aborted() {
+                    return PipelinedCallOutcome::Aborted(error);
+                }
+                let result = ToolExecutionResult {
+                    is_error: Some(true),
+                    diagnostics: Some(vec![tool_diagnostic("tool_error", &error.to_string())]),
+                    ..ToolExecutionResult::default()
+                };
+                PipelinedCallOutcome::Executed {
+                    args,
+                    result,
+                    ending: Ending::Failed { message: format!("Tool {tool_name} threw"), reason: None },
+                    state,
+                    duration_ms,
+                }
+            }
+        }
+    });
+    Ok(PipelinedCall { original_args, controller, handle })
 }

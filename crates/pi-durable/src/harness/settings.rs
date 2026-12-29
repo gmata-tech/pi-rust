@@ -99,6 +99,18 @@ pub enum AfterFailedRun {
     Withdraw,
 }
 
+/// How `pi.generation` handles a response that hits `StopReason::Length` with no tool calls and no non-empty
+/// visible text (for example, reasoning-only token exhaustion).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TruncatedEmptyPolicy {
+    /// Upstream default: treat as a final answer (passes through `on_yield` hooks).
+    #[default]
+    AcceptAsAnswer,
+    /// Fail the run as `model_error` (`truncated_empty`) unless an `on_yield` hook supplies a continuation.
+    FailUnlessContinued,
+}
+
 /// Partial retry policy of [`HarnessSettings`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RetryOverrides {
@@ -149,6 +161,10 @@ pub struct HarnessSettings {
     pub document_retention_ms: Option<f64>,
     /// What a failed run does with the inputs queued behind it; default `Keep`.
     pub after_failed_run: Option<AfterFailedRun>,
+    /// How `pi.generation` handles `StopReason::Length` with zero tool calls and empty visible text.
+    pub truncated_empty: Option<TruncatedEmptyPolicy>,
+    /// Start executing `stream_execute`-opted tools as soon as `ToolcallEnd` arrives during streaming.
+    pub streaming_tool_execution: Option<bool>,
     /// Consecutive interruptions without progress before a task ends. Default 5; infinity never ends it for restarts.
     /// Generations first charge interrupted requests and polls under the retry policy. Below 1 uses the default.
     pub restart_limit: Option<f64>,
@@ -171,6 +187,8 @@ pub struct Settings {
     pub context_retention_ms: f64,
     pub document_retention_ms: f64,
     pub after_failed_run: AfterFailedRun,
+    pub truncated_empty: TruncatedEmptyPolicy,
+    pub streaming_tool_execution: bool,
     pub restart_limit: f64,
 }
 
@@ -236,6 +254,8 @@ pub fn resolve_settings(settings: Option<&HarnessSettings>) -> Settings {
         context_retention_ms: settings.context_retention_ms.unwrap_or(DEFAULT_CONTEXT_RETENTION_MS),
         document_retention_ms: document_retention(settings.document_retention_ms),
         after_failed_run: settings.after_failed_run.unwrap_or_default(),
+        truncated_empty: settings.truncated_empty.unwrap_or_default(),
+        streaming_tool_execution: settings.streaming_tool_execution.unwrap_or(false),
         restart_limit: restart_limit(settings.restart_limit),
     }
 }

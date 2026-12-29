@@ -1,21 +1,27 @@
 //! The `request` and `poll` phases: streaming with throttled partial commits, and classification of the
 //! terminal provider message.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use pi_ai::retry::{is_retryable_assistant_error, retry_delay_ms};
-use pi_ai::{AssistantMessage, AssistantMessageEvent, Message, Model, StopReason, is_context_overflow};
+use pi_ai::transcript::current_tools;
+use pi_ai::{
+    AssistantMessage, AssistantMessageEvent, ContentBlock, Message, Model, StopReason, ToolCall, is_context_overflow,
+};
 use pi_chord::delta::Seg;
-use pi_chord::{Context, Json};
+use pi_chord::{AbortController, Context, Json};
 use tokio::task::JoinHandle;
 
 use super::{
-    GenerationCheckpoint, GenerationHooks, append_assistant, completed, convert_partial, create_generation, decode,
-    fail_no_model, hand_over, sleeping, unanswered, waiting,
+    GenerationCheckpoint, GenerationHooks, StreamEventHook, append_assistant, completed, convert_partial,
+    create_generation, decode, fail_no_model, hand_over, sleeping, unanswered, waiting,
 };
 use crate::documents::encode;
+use crate::env::SharedEnv;
 use crate::errors::{DurableError, DurableResult};
+use crate::harness::agent::agent_hooks;
 use crate::harness::compaction::{CompactionInput, create_compaction, select_cut};
 use crate::harness::inbox::{BoundaryAt, append_user, apply_boundary, prepare_boundary};
 use crate::harness::live::{
@@ -23,7 +29,10 @@ use crate::harness::live::{
 };
 use crate::harness::partial_changes::{PartialChanges, PartialCommit};
 use crate::harness::scheduler::TaskRuntime;
-use crate::harness::types::{CompactionReason, ModelRef, UserInput};
+use crate::harness::settings::TruncatedEmptyPolicy;
+use crate::harness::tool::{ToolHooks, spawn_pipelined_call};
+use crate::harness::tool_registration::ToolReplay;
+use crate::harness::types::{Agent, CompactionReason, ModelRef, ToolExecutionMode, UserInput};
 use crate::harness::usage::ensure_provider_session_id;
 use crate::harness::util::lock;
 use crate::ids::{EntryId, TaskId};
@@ -74,7 +83,10 @@ pub(super) async fn request(task: TaskRecord, runtime: TaskRuntime, context: Con
     };
     let view = runtime.context(conversation_id, &context, Some(cutoff)).await?;
     let mut messages = view.messages.clone();
-    for hooks in runtime.hooks::<GenerationHooks>(&context).await? {
+    let gen_hooks = runtime.hooks::<GenerationHooks>(&context).await?;
+    let stream_observers: Vec<StreamEventHook> =
+        gen_hooks.iter().filter_map(|hooks| hooks.on_stream_event.clone()).collect();
+    for hooks in gen_hooks {
         let Some(hook) = &hooks.before_request else { continue };
         match hook(messages.clone(), runtime.clone(), context.clone()).await {
             Ok(Some(replaced)) => messages = replaced,
@@ -101,10 +113,17 @@ pub(super) async fn request(task: TaskRecord, runtime: TaskRuntime, context: Con
         reasoning: (thinking_level != pi_ai::ThinkingLevel::Off).then_some(thinking_level),
         ..SimpleStreamOptions::default()
     };
-    let message = stream_response(&runtime, &model, messages, options, attempt, &context).await?;
+    let offered_for_stream: Vec<String> = current_tools(&view.messages).into_iter().map(|tool| tool.name).collect();
+    let message =
+        stream_response(&runtime, &model, messages, options, attempt, &stream_observers, &offered_for_stream, &context)
+            .await?;
     let (thinking_level, messages) = (Some(thinking_level), Some(view.messages));
     let request = Request { attempt, compacted, model: model_ref, thinking_level, cutoff, messages, poll_at: None };
-    classify(&runtime, request, message, &context).await
+    let res = classify(&runtime, request, message, &context).await;
+    if res.is_err() {
+        runtime.scheduler.core.pipelined_tools.abort_generation(runtime.task_id()).await;
+    }
+    res
 }
 
 /// After the sleep until `poll_at`; a run before it (an early wake, or a record of an earlier version) sleeps again.
@@ -233,19 +252,159 @@ fn into_partial(event: AssistantMessageEvent) -> Option<AssistantMessage> {
     }
 }
 
+/// Coordinates opt-in mid-stream pre-execution for one `request` stream and guarantees abort-on-drop cleanup
+/// unless explicitly disarmed when the stream ends with `StopReason::ToolUse`.
+struct StreamPipeliner {
+    runtime: TaskRuntime,
+    agent: Agent,
+    env: Option<SharedEnv>,
+    offered: HashSet<String>,
+    sequential_default: bool,
+    seen_any_call: bool,
+    had_unpipelined_call: bool,
+    had_sequential_call: bool,
+    batch_controller: AbortController,
+    signal_listener: u64,
+    disarmed: bool,
+}
+
+impl StreamPipeliner {
+    async fn maybe_new(runtime: &TaskRuntime, offered: &[String], context: &Context) -> DurableResult<Option<Self>> {
+        let settings = runtime.settings();
+        if !settings.streaming_tool_execution {
+            return Ok(None);
+        }
+        let agent = runtime.agent(context).await?;
+        // Never bypass `pi.tool` `before_tool` hooks (permission/blocking/rewrite hooks must run under `pi.tool`).
+        let has_before_tool_hook = agent_hooks(&agent, "pi.tool")
+            .into_iter()
+            .filter_map(|h| h.handlers.downcast::<ToolHooks>().ok())
+            .any(|hooks| hooks.before_tool.is_some());
+        if has_before_tool_hook {
+            return Ok(None);
+        }
+        // Only replay-safe tools (`ToolReplay::Safe`) may pre-execute before durable `Execute` intent commits.
+        let has_streamable = agent.tools.iter().any(|tool| {
+            tool.stream_execute && tool.replay == Some(ToolReplay::Safe) && offered.iter().any(|n| n == tool.name())
+        });
+        if !has_streamable {
+            return Ok(None);
+        }
+        // Preserve env error parity: if env construction errors, skip pipelining and let `pi.tool` report it.
+        let env = match runtime.env(context).await {
+            Ok(env) => env,
+            Err(_) => return Ok(None),
+        };
+        let batch_controller = AbortController::new();
+        runtime.scheduler.core.pipelined_tools.register_generation(runtime.task_id(), batch_controller.clone());
+        let linked = batch_controller.clone();
+        let signal_listener = runtime.signal().add_listener(move |reason| {
+            linked.abort(Some(reason.clone()));
+        });
+        Ok(Some(Self {
+            runtime: runtime.clone(),
+            agent,
+            env,
+            offered: offered.iter().cloned().collect(),
+            sequential_default: settings.tool_execution == ToolExecutionMode::Sequential,
+            seen_any_call: false,
+            had_unpipelined_call: false,
+            had_sequential_call: false,
+            batch_controller,
+            signal_listener,
+            disarmed: false,
+        }))
+    }
+
+    async fn on_tool_call_end(&mut self, call: &ToolCall, context: &Context) {
+        let first_call = !self.seen_any_call;
+        self.seen_any_call = true;
+        if self.had_sequential_call || self.batch_controller.signal().aborted() || self.runtime.signal().aborted() {
+            return;
+        }
+        if !self.offered.contains(&call.name) {
+            self.had_unpipelined_call = true;
+            if self.sequential_default {
+                self.had_sequential_call = true;
+            }
+            return;
+        }
+        let Some(tool) = self.agent.tools.iter().find(|tool| tool.name() == call.name).cloned() else {
+            self.had_unpipelined_call = true;
+            if self.sequential_default {
+                self.had_sequential_call = true;
+            }
+            return;
+        };
+        let is_sequential = self.sequential_default || tool.execution_mode == Some(ToolExecutionMode::Sequential);
+        let eligible = tool.stream_execute && tool.replay == Some(ToolReplay::Safe);
+        if is_sequential {
+            // Never pipeline anything after a sequential call in the same message; only pipeline a sequential
+            // call itself when it is the very first call in the message.
+            self.had_sequential_call = true;
+            if !first_call || self.had_unpipelined_call || !eligible {
+                self.had_unpipelined_call = true;
+                return;
+            }
+        } else if !eligible {
+            self.had_unpipelined_call = true;
+            return;
+        }
+        if let Ok(pipelined) = spawn_pipelined_call(
+            &self.runtime,
+            &self.agent,
+            self.env.clone(),
+            tool,
+            call.clone(),
+            self.batch_controller.signal(),
+            context,
+        )
+        .await
+        {
+            self.runtime.scheduler.core.pipelined_tools.insert(self.runtime.task_id(), call.id.clone(), pipelined);
+        } else {
+            self.had_unpipelined_call = true;
+        }
+    }
+
+    fn disarm(mut self) {
+        self.runtime.signal().remove_listener(self.signal_listener);
+        self.disarmed = true;
+    }
+
+    async fn abort_and_join(mut self) {
+        self.runtime.signal().remove_listener(self.signal_listener);
+        self.disarmed = true;
+        self.runtime.scheduler.core.pipelined_tools.abort_generation(self.runtime.task_id()).await;
+    }
+}
+
+impl Drop for StreamPipeliner {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.runtime.signal().remove_listener(self.signal_listener);
+            self.runtime.scheduler.core.pipelined_tools.abort_generation_now(self.runtime.task_id());
+        }
+    }
+}
+
 /// Stream one request and return the terminal message. Partials commit at most every `partial_interval_ms`
 /// with one commit in flight; the end waits for that commit, so no stale partial lands after the outcome. A commit
 /// appends what changed since the last one (`PartialChanges`), so its cost follows the new text.
+#[allow(clippy::too_many_arguments)]
 async fn stream_response(
     runtime: &TaskRuntime,
     model: &Model,
     messages: Vec<Message>,
     options: SimpleStreamOptions,
     attempt: u32,
+    stream_observers: &[StreamEventHook],
+    offered: &[String],
     context: &Context,
 ) -> DurableResult<AssistantMessage> {
     let interval = runtime.settings().progress.partial_interval_ms as f64;
     let request = pi_ai::Context { system_prompt: None, messages, tools: Vec::new() };
+    let mut pipeliner = StreamPipeliner::maybe_new(runtime, offered, context).await?;
     let mut events = runtime.models().stream_simple(model, &request, options);
     let mut pending: Option<AssistantMessage> = None;
     // Partials commit on the Harness's timer (`TaskRuntime::set_timer`); each firing sends one tick.
@@ -275,6 +434,14 @@ async fn stream_response(
         tokio::select! {
             event = events.next() => {
                 let Some(event) = event else { break };
+                for observer in stream_observers {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observer(&event)));
+                }
+                if let AssistantMessageEvent::ToolcallEnd { tool_call, .. } = &event
+                    && let Some(pipeliner) = pipeliner.as_mut()
+                {
+                    pipeliner.on_tool_call_end(tool_call, context).await;
+                }
                 if let Some(message) = event.final_message() {
                     last = Some(message.clone());
                     continue;
@@ -310,12 +477,23 @@ async fn stream_response(
     if let Some(handle) = in_flight {
         let _ = handle.await;
     }
-    Ok(last.unwrap_or_else(|| {
+    let terminal = last.unwrap_or_else(|| {
         let mut message = AssistantMessage::empty(model);
         message.stop_reason = StopReason::Error;
         message.error_message = Some("Stream ended without a terminal event".into());
         message
-    }))
+    });
+    if let Some(pipeliner) = pipeliner {
+        if terminal.stop_reason == StopReason::ToolUse
+            && terminal.tool_calls().next().is_some()
+            && !runtime.signal().aborted()
+        {
+            pipeliner.disarm();
+        } else {
+            pipeliner.abort_and_join().await;
+        }
+    }
+    Ok(terminal)
 }
 
 fn stop_reason_text(reason: StopReason) -> String {
@@ -438,6 +616,13 @@ impl Request {
     }
 }
 
+fn is_truncated_empty(message: &AssistantMessage) -> bool {
+    if message.stop_reason != StopReason::Length || message.tool_calls().next().is_some() {
+        return false;
+    }
+    !message.content.iter().filter_map(ContentBlock::as_text).any(|text| !text.trim().is_empty())
+}
+
 /// A final answer; the final boundary places queued items. The first `on_yield` continuation hands the run to a
 /// successor generation, unless the boundary selected a user item or a reset.
 async fn answer(runtime: &TaskRuntime, message: AssistantMessage, context: &Context) -> DurableResult<()> {
@@ -451,6 +636,20 @@ async fn answer(runtime: &TaskRuntime, message: AssistantMessage, context: &Cont
             Ok(next) => continuation = next,
             Err(error) => runtime.hook_failed(&hooks, error)?,
         }
+    }
+    if continuation.is_none()
+        && is_truncated_empty(&message)
+        && runtime.settings().truncated_empty == TruncatedEmptyPolicy::FailUnlessContinued
+    {
+        let runtime_ = runtime.clone();
+        let text = "Model response hit token limit without producing visible text or tool calls".to_owned();
+        let change = move |tx: Tx, _| async move {
+            let failure = super::prepare_failure(&tx, &runtime_).await?;
+            super::end_failed_run(&tx, &runtime_, failure, unanswered(RunFailureReason::ModelError, Some(&text)))
+                .await?;
+            Ok(super::failed(&text, "truncated_empty"))
+        };
+        return runtime.commit(change, context).await;
     }
     let (conversation_id, owner, core) = (runtime.conversation_id(), runtime.task_id(), runtime.scheduler.core.clone());
     let change = move |tx: Tx, _| async move {

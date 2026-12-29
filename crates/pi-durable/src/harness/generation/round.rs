@@ -125,6 +125,7 @@ async fn finish_tool_round(
     tools: Vec<TaskId>,
     context: &Context,
 ) -> DurableResult<()> {
+    runtime.scheduler.core.pipelined_tools.clear_generation(runtime.task_id()).await;
     let conversation_id = runtime.conversation_id();
     let outcomes = runtime.outcomes(&tools, context).await?;
     let controls: Vec<(TaskId, Option<ToolControl>)> = tools
@@ -222,6 +223,7 @@ fn end_live(tx: &Tx, live: &crate::session::Draft<LiveState>, owner: TaskId, end
 /// Runs after the round's tool tasks are terminal; calls never started get `aborted` results, unoffered ones
 /// `tool_unavailable`.
 pub(super) async fn abort(task: TaskRecord, runtime: TaskRuntime, context: Context) -> DurableResult<()> {
+    runtime.scheduler.core.pipelined_tools.abort_generation(runtime.task_id()).await;
     let checkpoint = decode(&task)?;
     if let Some(poll) = super::restart::deferred_of(&checkpoint) {
         super::restart::cancel_deferred(&runtime, &poll, &context).await;

@@ -314,13 +314,109 @@ pub async fn create_compaction(
 }
 
 /// The summary of a clean `stop` with text and no tool call; anything else is not a summary.
-fn summary_text(message: &AssistantMessage) -> Option<String> {
+pub(crate) fn summary_text(message: &AssistantMessage) -> Option<String> {
     if message.stop_reason != StopReason::Stop || message.tool_calls().next().is_some() {
         return None;
     }
     let text = message.content.iter().filter_map(ContentBlock::as_text).collect::<Vec<_>>().join("\n");
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Build a concise model summarization prompt for a bounded tail of `messages`, used by `compact_and_reset`.
+pub(crate) fn reset_summary_messages(messages: &[Message], instructions: Option<&str>, now: i64) -> Vec<Message> {
+    const MAX_SERIALIZED_CHARS: usize = 24_000;
+    let serialized = serialize_conversation(messages);
+    let bounded = tail_chars(&serialized, MAX_SERIALIZED_CHARS);
+    let focus = instructions.map(|text| format!("\n\nAdditional focus: {text}")).unwrap_or_default();
+    let prompt = format!(
+        "<conversation>\n{bounded}\n</conversation>\n\nSummarize the completed session above into a compact handoff (under 250 words) covering: user goals, actions/tools completed, current app/workspace state, and any open follow-ups. Omit raw tool dumps.{focus}"
+    );
+    vec![
+        Message::System(SystemMessage {
+            content: UserContent::Text(SUMMARIZATION_SYSTEM_PROMPT.into()),
+            sections: None,
+            tools_added: None,
+            tools_removed: None,
+            timestamp: now,
+        }),
+        Message::User(UserMessage { content: UserContent::Blocks(vec![ContentBlock::text(prompt)]), timestamp: now }),
+    ]
+}
+
+/// Deterministic, zero-cost bounded handoff digest of recent non-system messages (strips images and long dumps).
+pub(crate) fn build_handoff_digest(messages: &[Message], max_chars: usize) -> String {
+    let max_chars = max_chars.max(256);
+    let mut lines: Vec<String> = Vec::new();
+    for message in messages {
+        match message {
+            Message::User(user) => {
+                let text = match &user.content {
+                    UserContent::Text(text) => text.clone(),
+                    UserContent::Blocks(blocks) => {
+                        blocks.iter().filter_map(ContentBlock::as_text).collect::<Vec<_>>().join(" ")
+                    }
+                };
+                let trimmed = compact_whitespace(&text);
+                if !trimmed.is_empty() {
+                    lines.push(format!("- User: {}", head_chars(&trimmed, 240)));
+                }
+            }
+            Message::Assistant(assistant) => {
+                let text = assistant
+                    .content
+                    .iter()
+                    .filter_map(ContentBlock::as_text)
+                    .map(compact_whitespace)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let calls: Vec<String> = assistant.tool_calls().map(|c| c.name.clone()).collect();
+                if !calls.is_empty() {
+                    lines.push(format!("- Actions: {}", head_chars(&calls.join(", "), 180)));
+                }
+                if !text.is_empty() {
+                    lines.push(format!("- Assistant: {}", head_chars(&text, 240)));
+                }
+            }
+            Message::ToolResult(_) | Message::System(_) | Message::Custom(_) => {}
+        }
+    }
+    if lines.is_empty() {
+        return "Prior session had no text summary.".to_owned();
+    }
+    let mut kept: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for line in lines.into_iter().rev() {
+        let len = line.chars().count() + usize::from(!kept.is_empty());
+        if total + len > max_chars && !kept.is_empty() {
+            break;
+        }
+        total += len;
+        kept.push(line);
+    }
+    kept.reverse();
+    kept.join("\n")
+}
+
+fn compact_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn head_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() { format!("{kept}…") } else { kept }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let skip = count - max_chars;
+    let kept: String = text.chars().skip(skip).collect();
+    format!("[... earlier {skip} chars omitted ...]\n{kept}")
 }
 
 fn summary_failure(message: &AssistantMessage) -> String {

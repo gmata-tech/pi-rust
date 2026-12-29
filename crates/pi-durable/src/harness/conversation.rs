@@ -6,15 +6,20 @@ use pi_ai::{Message, UserContent, UserMessage};
 use pi_chord::Context;
 
 use super::agent::configure;
-use super::compaction::{CompactionInput, create_compaction};
+use super::compaction::{
+    CompactionInput, build_handoff_digest, create_compaction, reset_summary_messages, summary_text,
+};
 use super::context::read_context;
 use super::host::{ConversationInit, Harness};
+use super::inbox::INBOX_DOC;
+use super::live::LIVE_DOC;
 use super::submissions::Submission;
 use super::types::{Agent, AgentChange, CompactionReason, ContextView, SubmissionDraft};
 use super::view::ConversationWatch;
 use crate::entries::RESET_ENTRY;
-use crate::errors::DurableResult;
+use crate::errors::{DurableError, DurableResult};
 use crate::ids::{ConversationId, EntryId, TaskId};
+use crate::models::SimpleStreamOptions;
 use crate::session::{DocumentState, TransactionScope, Tx};
 use crate::types::{
     CommitOptions, ConversationOwnership, Cursor, DraftHead, EntryDraft, EntryQuery, EntryRecord, Page, ScanOrder,
@@ -52,6 +57,21 @@ impl CreateOptions {
         self.init = Some(Box::new(init));
         self
     }
+}
+
+/// Options of [`Conversation::compact_and_reset`].
+#[derive(Clone, Debug, Default)]
+pub struct CompactResetOptions {
+    /// Optional steering instructions when summarizing with the conversation's model.
+    pub instructions: Option<String>,
+    /// When `true`, summarize via the conversation's configured model first and fall back to the bounded
+    /// deterministic digest if no model is configured or summarization fails; when `false`, use the fast
+    /// zero-cost deterministic digest directly.
+    pub summarize_with_model: bool,
+    /// Optional prefix prepended to the handoff user message placed in the `RESET_ENTRY`.
+    pub handoff_prefix: Option<String>,
+    /// Maximum characters in the deterministic fallback digest (default 2,400 chars).
+    pub max_fallback_chars: Option<usize>,
 }
 
 /// Entry scan bounds of [`Conversation::entries`].
@@ -106,6 +126,111 @@ impl Conversation {
         let entry = EntryDraft { model, head: Some(DraftHead::SelfEntry), ..EntryDraft::new(RESET_ENTRY.kind()) };
         self.submit(SubmissionDraft::write(entry), context).await?;
         Ok(())
+    }
+
+    /// Compact the active context into a bounded handoff summary and start a fresh context via `RESET_ENTRY`,
+    /// preserving full history in storage. Idempotent when the conversation is already empty or freshly reset
+    /// with no subsequent non-system turns (returns `Ok(None)`). Fails with `ConversationBusy` if a run is live,
+    /// queued items exist, or new entries landed while summarizing.
+    pub async fn compact_and_reset(
+        &self,
+        options: CompactResetOptions,
+        context: &Context,
+    ) -> DurableResult<Option<String>> {
+        // Reject immediately if a run is active or inbox items are pending.
+        let live_state = self.harness.0.session.snapshot(&LIVE_DOC, self.id, context).await?;
+        if let Some(raw) = live_state {
+            let live = LIVE_DOC.decode(&raw)?;
+            if live.run.is_some() {
+                return Err(DurableError::ConversationBusy(self.id));
+            }
+        }
+        let inbox_state = self.harness.0.session.snapshot(&INBOX_DOC, self.id, context).await?;
+        if let Some(raw) = inbox_state {
+            let inbox = INBOX_DOC.decode(&raw)?;
+            if !inbox.items.is_empty() {
+                return Err(DurableError::ConversationBusy(self.id));
+            }
+        }
+
+        let view = self.context(context, None).await?;
+        let head_is_reset = view.head.as_ref().is_some_and(|head| head.kind == RESET_ENTRY.kind());
+        let has_turns_after_head = if head_is_reset {
+            view.contributions.iter().skip(1).flatten().any(|message| !matches!(message, Message::System(_)))
+        } else {
+            view.messages.iter().any(|message| !matches!(message, Message::System(_)))
+        };
+        if !has_turns_after_head {
+            return Ok(None);
+        }
+        let snapshot_tail = view.entries.last().map(|entry| entry.id);
+        let non_system: Vec<Message> =
+            view.messages.iter().filter(|message| !matches!(message, Message::System(_))).cloned().collect();
+        let mut summary: Option<String> = None;
+        if options.summarize_with_model
+            && let Ok(agent) = self.agent(context).await
+            && let Some(model_ref) = agent.model
+            && let Some(model) = self.harness.0.core.models.get_model(&model_ref.provider, &model_ref.model_id)
+        {
+            let settings = self.harness.0.core.settings();
+            let now = self.harness.0.core.now() as i64;
+            let messages = reset_summary_messages(&non_system, options.instructions.as_deref(), now);
+            let req = pi_ai::Context { system_prompt: None, messages, tools: Vec::new() };
+            let stream = &settings.stream;
+            let stream_opts = SimpleStreamOptions {
+                signal: context.abort_signal(),
+                telemetry: Some(context.telemetry()),
+                headers: stream.headers.clone().unwrap_or_default(),
+                timeout_ms: stream.timeout_ms,
+                max_retries: Some(0),
+                transport: stream.transport,
+                cache_retention: Some(pi_ai::CacheRetention::None),
+                reasoning: Some(pi_ai::simple_options::effort_thinking_level(&model, agent.thinking_level))
+                    .filter(|level| *level != pi_ai::ThinkingLevel::Off),
+                ..SimpleStreamOptions::default()
+            };
+            let reply = self.harness.0.core.models.complete_simple(&model, &req, stream_opts).await;
+            summary = summary_text(&reply);
+        }
+        let body =
+            summary.unwrap_or_else(|| build_handoff_digest(&non_system, options.max_fallback_chars.unwrap_or(2_400)));
+        let prefix = options
+            .handoff_prefix
+            .unwrap_or_else(|| "Previous session summary (context reset for a fresh session):\n\n".to_owned());
+        let handoff = format!("{prefix}{body}");
+
+        // Atomically verify the conversation is still idle, inbox is empty, and tail is unchanged before resetting.
+        let conversation_id = self.id;
+        let timestamp = self.harness.0.core.now() as i64;
+        let handoff_for_commit = handoff.clone();
+        self.commit(
+            move |tx| async move {
+                let live = tx.doc(&LIVE_DOC, conversation_id).await?.get()?;
+                if live.run.is_some() {
+                    return Err(DurableError::ConversationBusy(conversation_id));
+                }
+                let inbox = tx.doc(&INBOX_DOC, conversation_id).await?.get()?;
+                if !inbox.items.is_empty() {
+                    return Err(DurableError::ConversationBusy(conversation_id));
+                }
+                let page = tx.scan_entries(EntryQuery::new(conversation_id), 1, None).await?;
+                let current_tail = page.items.first().map(|entry| entry.id);
+                if current_tail != snapshot_tail {
+                    return Err(DurableError::ConversationBusy(conversation_id));
+                }
+                let model = Some(vec![Message::User(UserMessage {
+                    content: UserContent::Text(handoff_for_commit),
+                    timestamp,
+                })]);
+                let entry =
+                    EntryDraft { model, head: Some(DraftHead::SelfEntry), ..EntryDraft::new(RESET_ENTRY.kind()) };
+                tx.append_entry(conversation_id, entry).await?;
+                Ok(())
+            },
+            context,
+        )
+        .await?;
+        Ok(Some(handoff))
     }
 
     /// One commit scoped to this conversation.
